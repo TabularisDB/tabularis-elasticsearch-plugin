@@ -113,3 +113,72 @@ pub struct SearchResponse {
     pub shards: Shards,
     pub hits: Hits,
 }
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TasksListResponse {
+    #[serde(default)]
+    pub tasks: Vec<TaskInfo>,
+    #[serde(default)]
+    pub nodes: HashMap<String, TaskNodeInfo>,
+    #[serde(default)]
+    pub node_failures: Vec<TaskFailure>,
+    #[serde(default)]
+    pub task_failures: Vec<TaskOperationFailure>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TaskNodeInfo {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub ip: Option<String>,
+    #[serde(default)]
+    pub transport_address: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TaskInfo {
+    pub node: String,
+    pub id: i64,
+    pub action: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub running_time_in_nanos: i64,
+    #[serde(default)]
+    pub cancellable: bool,
+    #[serde(default)]
+    pub cancelled: bool,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CancelTaskResponse {
+    #[serde(default)]
+    pub node_failures: Vec<TaskFailure>,
+    #[serde(default)]
+    pub task_failures: Vec<TaskOperationFailure>,
+}
+
+/// Matches Elasticsearch `TaskOperationFailure.toXContent`, where `reason` is a
+/// nested exception object (`{"type": "...", "reason": "...", "caused_by": ...}`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct TaskOperationFailure {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub reason: Option<TaskFailure>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TaskFailure {
+    #[serde(rename = "type", default)]
+    pub error_type: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub caused_by: Option<Box<TaskFailure>>,
+}

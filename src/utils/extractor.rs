@@ -24,3 +24,11 @@ pub fn extract_query(params: &Value) -> Option<String> {
         .and_then(|d| d.as_str())
         .map(|s| s.to_string())
 }
+
+/// Extracts the "session_id" from the params object
+pub fn extract_session_id(params: &Value) -> Option<String> {
+    params
+        .get("session_id")
+        .and_then(|s| s.as_str())
+        .map(|s| s.to_string())
+}

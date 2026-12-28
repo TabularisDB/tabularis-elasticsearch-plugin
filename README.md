@@ -12,6 +12,7 @@ Current features
 - Mapping viewer: inspect index mappings (fields, types, nested structures)
 - Document samples: preview documents from an index (sampling/scroll)
 - Query execution: run Elasticsearch queries and show results in the Tabularis UI
+- Server sessions: list active cluster tasks and cancel cancellable tasks via the Elasticsearch Tasks API
 
 ## Usage
 
@@ -43,6 +44,23 @@ POST /post_index/_search
 ```
 
 The first line must contain the HTTP method and endpoint. The remaining content is sent as the request body.
+
+## Server Sessions
+
+The plugin implements Tabularis's Server Sessions capability (`server_sessions`, `server_session_cancel`) using the Elasticsearch Task Management API:
+
+| RPC Method | Elasticsearch API | Behavior |
+|------------|-------------------|----------|
+| `list_server_sessions` | `GET /_tasks?detailed=true&group_by=none` | Lists running cluster tasks (formatted as `<node_id>:<task_number>`), excluding the observer `_tasks` call and `internal:*` transport tasks. Requests sent by this plugin are stamped with a per-process `X-Opaque-Id` header so matching tasks are flagged with `is_current: true`. |
+| `cancel_server_session` | `POST /_tasks/{task_id}/_cancel` | Validates `session_id` as `<node_id>:<task_number>` and cancels the running task if cancellable. |
+| `terminate_server_session` | _(unsupported)_ | Returns JSON-RPC `-32601` (`MethodNotFound`) because Elasticsearch HTTP tasks do not have persistent server sessions to terminate; use `cancel_server_session` instead. |
+
+### Required Elasticsearch Cluster Privileges
+
+- **`monitor`** — required to list running tasks (`cluster:monitor/tasks/lists`).
+- **`cancel_task`** — required to cancel running tasks (`cluster:admin/tasks/cancel`).
+
+> **Note:** Because this driver currently declares `"readonly": true` (no document/grid row editing), some Tabularis host versions disable the **Cancel** button in the Sessions UI until the host distinguishes driver data-readonly from connection read-only.
 
 ## Installation
 ## Install from the registry

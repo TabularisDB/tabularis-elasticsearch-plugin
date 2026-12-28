@@ -45,6 +45,11 @@ pub async fn handle_line(line: &str) -> Value {
         "execute_query" => handlers::query::execute_query(id, &params).await,
         // "explain_query" => handlers::query::explain_query(id, &params).await,
 
+        // Server sessions (Elasticsearch Tasks API).
+        "list_server_sessions" => handlers::sessions::list_server_sessions(id, &params).await,
+        "cancel_server_session" => handlers::sessions::cancel_server_session(id, &params).await,
+        "terminate_server_session" => handlers::sessions::terminate_server_session(id, &params),
+
         // // CRUD.
         // "insert_record" => handlers::crud::insert_record(id, &params),
         // "update_record" => handlers::crud::update_record(id, &params),
