@@ -1,6 +1,9 @@
 use super::pool;
 use crate::error::PluginError;
-use crate::es::models::{EsqlResponse, Index, IndexMapping, SearchResponse, SqlResponse};
+use crate::es::models::{
+    CancelTaskResponse, EsqlResponse, Index, IndexMapping, SearchResponse, SqlResponse,
+    TaskFailure, TaskOperationFailure, TasksListResponse,
+};
 use crate::handlers::models::Query;
 use elasticsearch::http::headers::HeaderMap;
 use elasticsearch::http::request::JsonBody;
@@ -203,6 +206,213 @@ impl Client {
 
         Ok(response.json().await?)
     }
+
+    /// Fetch running cluster tasks via `GET /_tasks?detailed=true&group_by=none`.
+    pub async fn list_tasks(&self) -> Result<TasksListResponse, PluginError> {
+        let query_params = [("detailed", "true"), ("group_by", "none")];
+        let response = self
+            .es
+            .send(
+                Method::Get,
+                "/_tasks",
+                HeaderMap::new(),
+                Some(&query_params),
+                Option::<JsonBody<Value>>::None,
+                None,
+            )
+            .await?;
+
+        let status = response.status_code();
+        if status == StatusCode::OK {
+            let parsed: TasksListResponse = response.json().await?;
+            let failure_detail =
+                first_task_or_node_failure(&parsed.task_failures, &parsed.node_failures);
+            if let Some(detail) = failure_detail {
+                if parsed.tasks.is_empty() {
+                    return Err(PluginError::internal(format_es_error(
+                        "Failed to list Elasticsearch tasks",
+                        Some(detail.as_str()),
+                    )));
+                }
+                eprintln!("warning: Elasticsearch /_tasks returned partial failures: {detail}");
+            }
+            return Ok(parsed);
+        }
+
+        let body = response.text().await.unwrap_or_default();
+        let detail = extract_es_error_reason(&body);
+        match status {
+            StatusCode::FORBIDDEN => Err(PluginError::internal(format_es_error(
+                "Insufficient Elasticsearch cluster privileges to list tasks (requires 'monitor' privilege)",
+                detail.as_deref(),
+            ))),
+            StatusCode::UNAUTHORIZED => Err(PluginError::internal(format_es_error(
+                "Elasticsearch authentication failed while listing tasks",
+                detail.as_deref(),
+            ))),
+            _ => Err(PluginError::internal(format_es_error(
+                &format!("Failed to list Elasticsearch tasks (HTTP {status})"),
+                detail.as_deref(),
+            ))),
+        }
+    }
+
+    /// Cancel a running cluster task via `POST /_tasks/{task_id}/_cancel`.
+    /// Callers must validate `task_id` before calling this method.
+    pub async fn cancel_task(&self, task_id: &str) -> Result<(), PluginError> {
+        let path = format!("/_tasks/{task_id}/_cancel");
+        let response = self
+            .es
+            .send(
+                Method::Post,
+                &path,
+                HeaderMap::new(),
+                Option::<&[(&str, &str)]>::None,
+                Option::<JsonBody<Value>>::None,
+                None,
+            )
+            .await?;
+
+        let status = response.status_code();
+        let body = response.text().await.unwrap_or_default();
+
+        if status == StatusCode::OK {
+            if !body.trim().is_empty() {
+                let parsed: CancelTaskResponse = serde_json::from_str(&body).map_err(|err| {
+                    PluginError::internal(format!(
+                        "Failed to parse Elasticsearch cancel response for task '{task_id}': {err}"
+                    ))
+                })?;
+                if let Some(detail) =
+                    first_task_or_node_failure(&parsed.task_failures, &parsed.node_failures)
+                {
+                    return Err(PluginError::internal(format_es_error(
+                        &format!("Failed to cancel task '{task_id}'"),
+                        Some(detail.as_str()),
+                    )));
+                }
+            }
+            return Ok(());
+        }
+
+        let detail = extract_es_error_reason(&body);
+        match status {
+            StatusCode::NOT_FOUND => Err(PluginError::internal(format_es_error(
+                &format!("Task '{task_id}' was not found or has already completed"),
+                detail.as_deref(),
+            ))),
+            StatusCode::FORBIDDEN => Err(PluginError::internal(format_es_error(
+                &format!(
+                    "Insufficient Elasticsearch cluster privileges to cancel task '{task_id}' (requires 'cancel_task' privilege)"
+                ),
+                detail.as_deref(),
+            ))),
+            StatusCode::BAD_REQUEST => Err(PluginError::internal(format_es_error(
+                &format!("Task '{task_id}' cannot be cancelled"),
+                detail.as_deref(),
+            ))),
+            _ => Err(PluginError::internal(format_es_error(
+                &format!("Failed to cancel task '{task_id}' (HTTP {status})"),
+                detail.as_deref(),
+            ))),
+        }
+    }
+}
+
+fn format_es_error(prefix: &str, detail: Option<&str>) -> String {
+    match detail {
+        Some(reason) if !reason.is_empty() => format!("{prefix}: {reason}"),
+        _ => prefix.to_string(),
+    }
+}
+
+fn extract_es_error_reason(body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(error) = val.get("error") {
+            if let Some(reason) = error.get("reason").and_then(Value::as_str) {
+                if !reason.trim().is_empty() {
+                    return Some(reason.trim().to_string());
+                }
+            }
+            if let Some(reason) = error
+                .get("root_cause")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|rc| rc.get("reason"))
+                .and_then(Value::as_str)
+            {
+                if !reason.trim().is_empty() {
+                    return Some(reason.trim().to_string());
+                }
+            }
+            if let Some(err_str) = error.as_str() {
+                if !err_str.trim().is_empty() {
+                    return Some(err_str.trim().to_string());
+                }
+            }
+        }
+    }
+
+    Some(trimmed.to_string())
+}
+
+fn first_task_or_node_failure(
+    task_failures: &[TaskOperationFailure],
+    node_failures: &[TaskFailure],
+) -> Option<String> {
+    if let Some(op_failure) = task_failures.first() {
+        return op_failure
+            .reason
+            .as_ref()
+            .and_then(extract_task_failure_detail)
+            .or_else(|| {
+                op_failure
+                    .status
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| Some("task operation failed".to_string()));
+    }
+    if let Some(node_failure) = node_failures.first() {
+        return extract_task_failure_detail(node_failure)
+            .or_else(|| Some("node operation failed".to_string()));
+    }
+    None
+}
+
+fn extract_task_failure_detail(failure: &TaskFailure) -> Option<String> {
+    let mut current = failure;
+    while let Some(cause) = current.caused_by.as_deref() {
+        current = cause;
+    }
+
+    current
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            current
+                .error_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            failure
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_string)
 }
 
 #[cfg(test)]
